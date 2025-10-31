@@ -1,0 +1,478 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Прокат CRM — готовая версия</title>
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <link href="https://unpkg.com/tailwindcss@^2/dist/tailwind.min.css" rel="stylesheet">
+  <style>
+    /* Simple modal fade animation */
+    .modal-backdrop { background: rgba(0,0,0,0.45); }
+    .modal-card { transform: translateY(10px); transition: all .18s ease; }
+    .modal-open .modal-card { transform: translateY(0); }
+    /* small responsive tweaks */
+    @media (max-width: 640px) {
+      .sidebar { display:none; }
+    }
+  </style>
+</head>
+<body class="bg-gray-100 text-gray-800">
+  <div id="root"></div>
+
+<script type="text/javascript">
+const e = React.createElement;
+const { useState, useEffect, useMemo } = React;
+
+/* Utilities */
+const STORAGE_KEYS = {
+  rentals: 'prokat_rentals',
+  clients: 'prokat_clients',
+  equipment: 'prokat_equipment',
+  expenses: 'prokat_expenses',
+  repairs: 'prokat_repairs',
+  writeoffs: 'prokat_writeoffs',
+  arrivals: 'prokat_arrivals'
+};
+
+function load(key){ try{ const v=localStorage.getItem(key); return v?JSON.parse(v):[];}catch{return [];} }
+function save(key,data){ localStorage.setItem(key, JSON.stringify(data)); }
+function uid(){ return Date.now().toString(36) + Math.random().toString(36).slice(2,8); }
+function formatDate(d){ if(!d) return ''; const dt=new Date(d); return dt.toLocaleDateString('ru-RU'); }
+function toISO(dateStr){ if(!dateStr) return ''; // expects yyyy-mm-dd or similar
+  const d = new Date(dateStr);
+  if(isNaN(d)) return dateStr;
+  return d.toISOString().slice(0,10);
+}
+function daysBetween(a,b){ if(!a||!b) return 0; const A=new Date(a); const B=new Date(b); const diff=Math.round((B-A)/(24*3600*1000)); return diff>0?diff:0; }
+
+/* CSV export */
+function exportAllCSV(all){
+  const parts=[];
+  function addSection(name, arr){
+    parts.push(`--- ${name} ---`);
+    if(arr.length===0){ parts.push(''); return; }
+    const keys = Array.from(new Set(arr.flatMap(o=>Object.keys(o))));
+    parts.push(keys.join(','));
+    arr.forEach(item=>{
+      parts.push(keys.map(k=>`"${String(item[k]??'').replace(/"/g,'""')}"`).join(','));
+    });
+    parts.push('');
+  }
+  addSection('Rentals', all.rentals);
+  addSection('Clients', all.clients);
+  addSection('Equipment', all.equipment);
+  addSection('Expenses', all.expenses);
+  addSection('Repairs', all.repairs);
+  addSection('Writeoffs', all.writeoffs);
+  addSection('Arrivals', all.arrivals);
+  const blob = new Blob([parts.join('\\n')], {type: 'text/csv;charset=utf-8;'});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a'); a.href=url; a.download='prokat_data.csv'; a.click();
+  URL.revokeObjectURL(url);
+}
+
+/* Seed data if empty */
+function ensureSeed(){
+  if(!localStorage.getItem(STORAGE_KEYS.clients)){
+    save(STORAGE_KEYS.clients, [
+      { id:'c1', name:'Иван Иванов', phone:'+7 999 111-22-33', email:'ivan@mail.ru' },
+      { id:'c2', name:'Мария Петрова', phone:'+7 999 222-33-44', email:'maria@mail.ru' }
+    ]);
+  }
+  if(!localStorage.getItem(STORAGE_KEYS.equipment)){
+    save(STORAGE_KEYS.equipment, [
+      { id:'e1', name:'Перфоратор Bosch', qty:5, price:800 },
+      { id:'e2', name:'Генератор Honda', qty:2, price:1500 }
+    ]);
+  }
+  if(!localStorage.getItem(STORAGE_KEYS.rentals)){
+    const t=new Date(); const tom=new Date(t.getTime()+24*3600*1000); const in3=new Date(t.getTime()+3*24*3600*1000);
+    save(STORAGE_KEYS.rentals, [
+      { id:'r1', clientId:'c1', equipmentId:'e1', qty:1, pricePerDay:800, startDate: tom.toISOString().slice(0,10), endDate: in3.toISOString().slice(0,10), status:'in_rent' }
+    ]);
+  }
+}
+ensureSeed();
+
+/* Modal component */
+function Modal({open, title, fields, initial, onClose, onSave}) {
+  const [form, setForm] = useState(initial || {});
+  useEffect(()=> setForm(initial || {}), [initial, open]);
+  if(!open) return null;
+  return e('div', {className:'fixed inset-0 z-40 flex items-center justify-center'},
+    e('div',{className:'absolute inset-0 modal-backdrop', onClick: onClose}),
+    e('div',{className:'relative z-50 w-full max-w-2xl'}, 
+      e('div',{className:'bg-white rounded shadow-lg p-6 modal-card'},
+        e('div',{className:'flex justify-between items-center mb-4'},
+          e('h3',{className:'text-lg font-semibold'}, title),
+          e('button',{onClick:onClose, className:'text-gray-500'}, '✕')
+        ),
+        e('div',{className:'space-y-3'},
+          fields.map(f => {
+            const value = form[f.key] ?? '';
+            return e('div',{key:f.key},
+              e('label',{className:'block text-sm text-gray-700 mb-1'}, f.label),
+              f.type==='textarea'
+                ? e('textarea',{className:'w-full border rounded p-2', value, onChange: (ev)=> setForm({...form,[f.key]:ev.target.value})})
+                : e('input',{type: f.type||'text', className:'w-full border rounded p-2', value, onChange:(ev)=> setForm({...form,[f.key]:ev.target.value})})
+            )
+          })
+        ),
+        e('div',{className:'flex justify-end gap-2 mt-4'},
+          e('button',{onClick:onClose, className:'px-4 py-2 rounded border'}, 'Отмена'),
+          e('button',{onClick: ()=> onSave(form), className:'px-4 py-2 rounded bg-blue-600 text-white'}, 'Сохранить')
+        )
+      )
+    )
+  );
+}
+
+/* Small UI controls */
+function Topbar({profit, onExport}) {
+  return e('div',{className:'bg-white border-b px-4 py-3 flex items-center justify-between'},
+    e('div',{className:'font-bold text-xl'}, 'Прокат CRM'),
+    e('div',{className:'flex items-center gap-4 text-sm text-gray-600'},
+      e('div', null, new Date().toLocaleString()),
+      e('div', null, ['Чистая прибыль: ', e('strong', null, profit + ' ₽')]),
+      e('button',{onClick:onExport, className:'px-3 py-1 bg-indigo-600 text-white rounded'}, 'Экспорт данных')
+    )
+  );
+}
+
+/* AddInline for generic adds */
+function AddInline({columns, onAdd}) {
+  const [form, setForm] = useState({});
+  return e('div',{className:'bg-white p-3 rounded shadow-sm mb-3'},
+    e('div',{className:'flex gap-2 flex-wrap'},
+      columns.map(c=> e('input',{key:c, placeholder:c, value: form[c]||'', onChange: (ev)=> setForm({...form,[c]:ev.target.value}), className:'border px-2 py-1 rounded'})),
+      e('button',{onClick: ()=>{ onAdd(form); setForm({}); }, className:'px-3 py-1 bg-green-600 text-white rounded'}, 'Добавить')
+    )
+  );
+}
+
+/* AddRental specialized */
+function AddRental({clients, equipment, onAdd}) {
+  const [form, setForm] = useState({clientId:'', equipmentId:'', qty:1, pricePerDay:'', startDate:'', endDate:''});
+  return e('div',{className:'bg-white p-3 rounded shadow-sm mb-3'},
+    e('div',{className:'flex gap-2 items-center flex-wrap'},
+      e('select',{className:'border p-2 rounded', value:form.clientId, onChange:(e)=> setForm({...form, clientId:e.target.value})},
+        e('option',{value:''}, 'Клиент'),
+        clients.map(c=> e('option',{key:c.id, value:c.id}, c.name))
+      ),
+      e('select',{className:'border p-2 rounded', value:form.equipmentId, onChange:(e)=> setForm({...form, equipmentId:e.target.value})},
+        e('option',{value:''}, 'Инструмент'),
+        equipment.map(eq=> e('option',{key:eq.id, value:eq.id}, eq.name))
+      ),
+      e('input',{type:'number', className:'border p-2 rounded w-20', value:form.qty, min:1, onChange:(e)=> setForm({...form, qty:e.target.value})}),
+      e('input',{placeholder:'Цена/день', className:'border p-2 rounded w-28', value:form.pricePerDay, onChange:(e)=> setForm({...form, pricePerDay:e.target.value})}),
+      e('input',{type:'date', className:'border p-2 rounded', value:form.startDate, onChange:(e)=> setForm({...form, startDate:e.target.value})}),
+      e('input',{type:'date', className:'border p-2 rounded', value:form.endDate, onChange:(e)=> setForm({...form, endDate:e.target.value})}),
+      e('button',{onClick: ()=>{ if(!form.clientId||!form.equipmentId) return alert('Выберите клиента и инструмент'); onAdd({...form, status:'in_rent', id:uid()}); setForm({clientId:'', equipmentId:'', qty:1, pricePerDay:'', startDate:'', endDate:''}); }, className:'px-3 py-1 bg-green-600 text-white rounded'}, 'Добавить прокат')
+    )
+  );
+}
+
+/* Generic table */
+function Table({items, columns, onEdit, onDelete, clients=[], equipment=[]}) {
+  return e('div',{className:'bg-white p-3 rounded shadow-sm'},
+    e('table',{className:'w-full text-sm border-collapse'},
+      e('thead',null, e('tr',{className:'bg-gray-50'}, e('th',{className:'p-2'}, '#'), columns.map(c=> e('th',{key:c, className:'p-2'}, c)), e('th',{className:'p-2'}, 'Действия'))),
+      e('tbody', null, items.map((it, idx)=> e('tr',{key:it.id, className:'border-t'},
+        e('td',{className:'p-2'}, idx+1),
+        columns.map(col=> e('td',{key:col, className:'p-2'},
+          col==='clientId' ? (clients.find(c=>c.id===it[col])?.name || it[col]) :
+          col==='equipmentId' ? (equipment.find(e=>e.id===it[col])?.name || it[col]) :
+          it[col]
+        )),
+        e('td',{className:'p-2'},
+          e('button',{onClick: ()=> onEdit(it), className:'text-indigo-600 mr-3'}, 'Редактировать'),
+          e('button',{onClick: ()=> { if(confirm('Удалить запись?')) onDelete(it.id); }, className:'text-red-600'}, 'Удалить')
+        )
+      )))
+    )
+  );
+}
+
+/* Calendar simple view */
+function CalendarView({eventsByDate, clients, equipment, onOpen}) {
+  const dates = Object.keys(eventsByDate).sort();
+  return e('div', null,
+    e('div',{className:'grid grid-cols-2 gap-4'}, dates.map(d=> e('div',{key:d, className:'bg-white p-3 rounded shadow-sm'},
+      e('div',{className:'font-medium'}, d),
+      e('ul',{className:'mt-2'}, eventsByDate[d].map((ev, i)=> e('li',{key:i, className:'text-sm py-1'},
+        e('button',{onClick: ()=> onOpen(ev.rental), className:'text-indigo-600 underline'}, ev.type==='start' ? 'Выдача' : 'Возврат'),
+        ' — ',
+        (clients.find(c=>c.id===ev.rental.clientId)?.name || ev.rental.clientId),
+        ' / ',
+        (equipment.find(eq=>eq.id===ev.rental.equipmentId)?.name || ev.rental.equipmentId)
+      )))
+    )))
+  );
+}
+
+/* Reports chart using Chart.js */
+function Reports({rentals, expenses}) {
+  const ctxId = 'chart-' + Math.random().toString(36).slice(2,8);
+  useEffect(()=>{
+    const monthly = {};
+    rentals.forEach(r=>{
+      const m = (r.startDate||'').slice(0,7) || 'unknown';
+      const days = daysBetween(r.startDate, r.endDate) || 1;
+      monthly[m] = monthly[m] || {income:0, expenses:0};
+      monthly[m].income += Number(r.pricePerDay||0) * days * (Number(r.qty||1));
+    });
+    expenses.forEach(ex=>{
+      const m = (ex.date||'').slice(0,7) || 'unknown';
+      monthly[m] = monthly[m] || {income:0, expenses:0};
+      monthly[m].expenses += Number(ex.amount||0);
+    });
+    const months = Object.keys(monthly).sort();
+    const dataIncome = months.map(m=> monthly[m].income);
+    const dataExpenses = months.map(m=> monthly[m].expenses);
+    const ctx = document.getElementById(ctxId);
+    if(!ctx) return;
+    new Chart(ctx, {
+      type: 'bar',
+      data: { labels: months, datasets: [
+        { label: 'Доход', data: dataIncome, backgroundColor: '#60a5fa' },
+        { label: 'Расходы', data: dataExpenses, backgroundColor: '#fca5a5' }
+      ]},
+      options: { responsive:true, maintainAspectRatio:false }
+    });
+  }, [rentals, expenses]);
+  return e('div', {style:{height:300}}, e('canvas',{id:ctxId}));
+}
+
+/* MAIN APP */
+function App(){
+  // load data
+  const [rentals, setRentals] = useState(()=> load(STORAGE_KEYS.rentals));
+  const [clients, setClients] = useState(()=> load(STORAGE_KEYS.clients));
+  const [equipment, setEquipment] = useState(()=> load(STORAGE_KEYS.equipment));
+  const [expenses, setExpenses] = useState(()=> load(STORAGE_KEYS.expenses));
+  const [repairs, setRepairs] = useState(()=> load(STORAGE_KEYS.repairs));
+  const [writeoffs, setWriteoffs] = useState(()=> load(STORAGE_KEYS.writeoffs));
+  const [arrivals, setArrivals] = useState(()=> load(STORAGE_KEYS.arrivals));
+
+  useEffect(()=> save(STORAGE_KEYS.rentals, rentals), [rentals]);
+  useEffect(()=> save(STORAGE_KEYS.clients, clients), [clients]);
+  useEffect(()=> save(STORAGE_KEYS.equipment, equipment), [equipment]);
+  useEffect(()=> save(STORAGE_KEYS.expenses, expenses), [expenses]);
+  useEffect(()=> save(STORAGE_KEYS.repairs, repairs), [repairs]);
+  useEffect(()=> save(STORAGE_KEYS.writeoffs, writeoffs), [writeoffs]);
+  useEffect(()=> save(STORAGE_KEYS.arrivals, arrivals), [arrivals]);
+
+  // auto-update rental status
+  useEffect(()=>{
+    const today = new Date();
+    let changed=false;
+    const upd = rentals.map(r=>{
+      if(!r.endDate) return r;
+      const end = new Date(r.endDate + 'T23:59:59');
+      if(end < today && r.status === 'in_rent'){ changed=true; return {...r, status:'returned'}; }
+      return r;
+    });
+    if(changed) setRentals(upd);
+  }, []); // run once
+
+  const [query, setQuery] = useState('');
+  const [active, setActive] = useState('rentals');
+
+  // modal
+  const [modalOpen, setModalOpen] = useState(false);
+  const [modalFields, setModalFields] = useState([]);
+  const [modalInitial, setModalInitial] = useState(null);
+  const [modalTitle, setModalTitle] = useState('');
+  const [modalSaveFn, setModalSaveFn] = useState(()=>()=>{});
+
+  function openEdit(section, item){
+    setModalOpen(true);
+    setModalInitial(item);
+    setModalTitle('Редактировать — ' + section);
+    const fieldsBy = {
+      rentals: [
+        {key:'clientId', label:'Client ID'},
+        {key:'equipmentId', label:'Equipment ID'},
+        {key:'qty', label:'Количество', type:'number'},
+        {key:'pricePerDay', label:'Цена/день', type:'number'},
+        {key:'startDate', label:'Дата выдачи', type:'date'},
+        {key:'endDate', label:'Дата возврата', type:'date'},
+        {key:'status', label:'Статус'}
+      ],
+      clients: [
+        {key:'name', label:'Имя'}, {key:'phone', label:'Телефон'}, {key:'email', label:'Email'}
+      ],
+      equipment: [
+        {key:'name', label:'Название'}, {key:'qty', label:'Количество', type:'number'}, {key:'price', label:'Цена', type:'number'}
+      ],
+      expenses: [
+        {key:'category', label:'Категория'}, {key:'desc', label:'Описание'}, {key:'amount', label:'Сумма', type:'number'}, {key:'date', label:'Дата', type:'date'}
+      ],
+      repairs: [
+        {key:'equipmentId', label:'Equipment ID'}, {key:'start', label:'Дата начала', type:'date'}, {key:'end', label:'Дата окончания', type:'date'}, {key:'cost', label:'Стоимость', type:'number'}
+      ],
+      writeoffs: [
+        {key:'equipmentId', label:'Equipment ID'}, {key:'date', label:'Дата', type:'date'}, {key:'reason', label:'Причина'}
+      ],
+      arrivals: [
+        {key:'name', label:'Название'}, {key:'qty', label:'Количество', type:'number'}, {key:'price', label:'Цена', type:'number'}, {key:'date', label:'Дата', type:'date'}
+      ]
+    };
+    setModalFields(fieldsBy[section] || []);
+    setModalSaveFn(()=> (updated)=>{
+      if(section==='rentals') setRentals(r=> r.map(x=> x.id===updated.id?{...x,...updated}:x));
+      if(section==='clients') setClients(r=> r.map(x=> x.id===updated.id?{...x,...updated}:x));
+      if(section==='equipment') setEquipment(r=> r.map(x=> x.id===updated.id?{...x,...updated}:x));
+      if(section==='expenses') setExpenses(r=> r.map(x=> x.id===updated.id?{...x,...updated}:x));
+      if(section==='repairs') setRepairs(r=> r.map(x=> x.id===updated.id?{...x,...updated}:x));
+      if(section==='writeoffs') setWriteoffs(r=> r.map(x=> x.id===updated.id?{...x,...updated}:x));
+      if(section==='arrivals') setArrivals(r=> r.map(x=> x.id===updated.id?{...x,...updated}:x));
+      setModalOpen(false);
+    });
+  }
+
+  function addTo(section, obj){
+    const withId = {...obj, id: uid()};
+    if(section==='rentals') setRentals(r=> [...r, withId]);
+    if(section==='clients') setClients(r=> [...r, withId]);
+    if(section==='equipment') setEquipment(r=> [...r, withId]);
+    if(section==='expenses') setExpenses(r=> [...r, withId]);
+    if(section==='repairs') setRepairs(r=> [...r, withId]);
+    if(section==='writeoffs') setWriteoffs(r=> [...r, withId]);
+    if(section==='arrivals') setArrivals(r=> [...r, withId]);
+  }
+  function deleteFrom(section, id){
+    if(!confirm('Удалить запись?')) return;
+    if(section==='rentals') setRentals(r=> r.filter(x=> x.id!==id));
+    if(section==='clients') setClients(r=> r.filter(x=> x.id!==id));
+    if(section==='equipment') setEquipment(r=> r.filter(x=> x.id!==id));
+    if(section==='expenses') setExpenses(r=> r.filter(x=> x.id!==id));
+    if(section==='repairs') setRepairs(r=> r.filter(x=> x.id!==id));
+    if(section==='writeoffs') setWriteoffs(r=> r.filter(x=> x.id!==id));
+    if(section==='arrivals') setArrivals(r=> r.filter(x=> x.id!==id));
+  }
+
+  const income = rentals.reduce((sum,r)=> sum + (Number(r.pricePerDay||0) * (daysBetween(r.startDate,r.endDate)||1) * Number(r.qty||1)), 0);
+  const expenseSum = expenses.reduce((s,e)=> s + Number(e.amount||0), 0);
+  const profit = income - expenseSum;
+
+  const eventsByDate = {};
+  rentals.forEach(r=>{
+    if(r.startDate){ eventsByDate[r.startDate] = eventsByDate[r.startDate] || []; eventsByDate[r.startDate].push({type:'start', rental:r}); }
+    if(r.endDate){ eventsByDate[r.endDate] = eventsByDate[r.endDate] || []; eventsByDate[r.endDate].push({type:'end', rental:r}); }
+  });
+
+  // search match
+  function match(obj){
+    if(!query) return true;
+    const q = query.toLowerCase();
+    return Object.values(obj).some(v=> String(v||'').toLowerCase().includes(q));
+  }
+
+  // monthly series for reports
+  function monthlySeries(){
+    const map = {};
+    rentals.forEach(r=>{
+      const m = (r.startDate||'').slice(0,7) || 'unknown';
+      const days = daysBetween(r.startDate, r.endDate) || 1;
+      map[m] = map[m] || {income:0, expenses:0};
+      map[m].income += Number(r.pricePerDay||0) * days * Number(r.qty||1);
+    });
+    expenses.forEach(ex=>{
+      const m = (ex.date||'').slice(0,7) || 'unknown';
+      map[m] = map[m] || {income:0, expenses:0};
+      map[m].expenses += Number(ex.amount||0);
+    });
+    const months = Object.keys(map).sort();
+    return months.map(m=> ({month:m, income: map[m].income, expenses: map[m].expenses, profit: map[m].income - map[m].expenses}));
+  }
+
+  // UI
+  return e('div', null,
+    e(Topbar, {profit, onExport: ()=> exportAllCSV({rentals, clients, equipment, expenses, repairs, writeoffs, arrivals})}),
+    e('div', {className:'flex'},
+      e('aside', {className:'w-64 bg-white border-r p-4 sidebar'},
+        e('nav', {className:'space-y-2 text-sm'},
+          e('button', {className:`w-full text-left p-2 rounded ${active==='rentals'?'bg-indigo-50':''}`, onClick: ()=> setActive('rentals')}, 'Прокат'),
+          e('button', {className:`w-full text-left p-2 rounded ${active==='clients'?'bg-indigo-50':''}`, onClick: ()=> setActive('clients')}, 'Клиенты'),
+          e('button', {className:`w-full text-left p-2 rounded ${active==='equipment'?'bg-indigo-50':''}`, onClick: ()=> setActive('equipment')}, 'Оборудование'),
+          e('button', {className:`w-full text-left p-2 rounded ${active==='expenses'?'bg-indigo-50':''}`, onClick: ()=> setActive('expenses')}, 'Расходы'),
+          e('button', {className:`w-full text-left p-2 rounded ${active==='repairs'?'bg-indigo-50':''}`, onClick: ()=> setActive('repairs')}, 'Ремонт'),
+          e('button', {className:`w-full text-left p-2 rounded ${active==='writeoffs'?'bg-indigo-50':''}`, onClick: ()=> setActive('writeoffs')}, 'Списание'),
+          e('button', {className:`w-full text-left p-2 rounded ${active==='arrivals'?'bg-indigo-50':''}`, onClick: ()=> setActive('arrivals')}, 'Приход'),
+          e('button', {className:`w-full text-left p-2 rounded ${active==='calendar'?'bg-indigo-50':''}`, onClick: ()=> setActive('calendar')}, 'Календарь'),
+          e('button', {className:`w-full text-left p-2 rounded ${active==='reports'?'bg-indigo-50':''}`, onClick: ()=> setActive('reports')}, 'Отчёты')
+        )
+      ),
+      e('main', {className:'flex-1 p-6'},
+        e('div', {className:'mb-4 flex items-center justify-between'},
+          e('input', {placeholder:'Поиск...', value:query, onChange:(e)=> setQuery(e.target.value), className:'border px-3 py-2 rounded w-1/3'}),
+          e('div', {className:'text-sm text-gray-500'}, ['Раздел: ', e('strong', null, active)])
+        ),
+        active==='rentals' && e('section', null,
+          e('div', {className:'flex items-center justify-between mb-3'}, e('h2', {className:'text-lg font-semibold'}, 'Прокат'), e('div', {className:'text-sm text-gray-500'}, ['Доход: ', e('strong', null, income + ' ₽')])),
+          e(AddRental, {clients, equipment, onAdd: (o)=> addTo('rentals', o)}),
+          e(Table, {items: rentals.filter(match), columns:['id','clientId','equipmentId','qty','pricePerDay','startDate','endDate','status'], onEdit: openEdit, onDelete: (id)=> deleteFrom('rentals', id), clients, equipment})
+        ),
+        active==='clients' && e('section', null,
+          e('h2', {className:'text-lg font-semibold mb-3'}, 'Клиенты'),
+          e(AddInline, {columns:['name','phone','email'], onAdd: (o)=> addTo('clients', o)}),
+          e(Table, {items: clients.filter(match), columns:['id','name','phone','email'], onEdit: openEdit, onDelete: (id)=> deleteFrom('clients', id)})
+        ),
+        active==='equipment' && e('section', null,
+          e('h2', {className:'text-lg font-semibold mb-3'}, 'Оборудование'),
+          e(AddInline, {columns:['name','qty','price'], onAdd: (o)=> addTo('equipment', o)}),
+          e(Table, {items: equipment.filter(match), columns:['id','name','qty','price'], onEdit: openEdit, onDelete: (id)=> deleteFrom('equipment', id)})
+        ),
+        active==='expenses' && e('section', null,
+          e('h2', {className:'text-lg font-semibold mb-3'}, 'Расходы'),
+          e(AddInline, {columns:['category','desc','amount','date'], onAdd: (o)=> addTo('expenses', o)}),
+          e(Table, {items: expenses.filter(match), columns:['id','category','desc','amount','date'], onEdit: openEdit, onDelete: (id)=> deleteFrom('expenses', id)})
+        ),
+        active==='repairs' && e('section', null,
+          e('h2', {className:'text-lg font-semibold mb-3'}, 'Ремонт'),
+          e(AddInline, {columns:['equipmentId','start','end','cost'], onAdd: (o)=> addTo('repairs', o)}),
+          e(Table, {items: repairs.filter(match), columns:['id','equipmentId','start','end','cost'], onEdit: openEdit, onDelete: (id)=> deleteFrom('repairs', id)})
+        ),
+        active==='writeoffs' && e('section', null,
+          e('h2', {className:'text-lg font-semibold mb-3'}, 'Списание'),
+          e(AddInline, {columns:['equipmentId','date','reason'], onAdd: (o)=> addTo('writeoffs', o)}),
+          e(Table, {items: writeoffs.filter(match), columns:['id','equipmentId','date','reason'], onEdit: openEdit, onDelete: (id)=> deleteFrom('writeoffs', id)})
+        ),
+        active==='arrivals' && e('section', null,
+          e('h2', {className:'text-lg font-semibold mb-3'}, 'Приход'),
+          e(AddInline, {columns:['name','qty','price','date'], onAdd: (o)=> addTo('arrivals', o)}),
+          e(Table, {items: arrivals.filter(match), columns:['id','name','qty','price','date'], onEdit: openEdit, onDelete: (id)=> deleteFrom('arrivals', id)})
+        ),
+        active==='calendar' && e('section', null,
+          e('h2',{className:'text-lg font-semibold mb-3'}, 'Календарь (выдачи / возвраты)'),
+          e(CalendarView, {eventsByDate, clients, equipment, onOpen: (r)=> openEdit('rentals', r)})
+        ),
+        active==='reports' && e('section', null,
+          e('h2',{className:'text-lg font-semibold mb-3'}, 'Отчёты'),
+          e('div',{className:'bg-white p-4 rounded shadow-sm mb-4'},
+            e('div',{className:'text-sm mb-2'}, ['Итоги: доходы ', e('strong', null, income + ' ₽'), ', расходы ', e('strong', null, expenseSum + ' ₽'), ', прибыль ', e('strong', null, profit + ' ₽')]),
+            e(Reports, {rentals, expenses})
+          ),
+          e('div',{className:'bg-white p-4 rounded shadow-sm'}, 
+            e('h3',{className:'font-semibold mb-2'}, 'Таблица по месяцам'),
+            e('table',{className:'w-full text-sm border-collapse'},
+              e('thead', null, e('tr',{className:'bg-gray-50'}, e('th',{className:'p-2'}, 'Месяц'), e('th',{className:'p-2'}, 'Доход'), e('th',{className:'p-2'}, 'Расходы'), e('th',{className:'p-2'}, 'Прибыль'))),
+              e('tbody', null, monthlySeries().map(m=> e('tr',{key:m.month}, e('td',{className:'p-2'}, m.month), e('td',{className:'p-2'}, m.income), e('td',{className:'p-2'}, m.expenses), e('td',{className:'p-2'}, m.profit))))
+            )
+          )
+        )
+      )
+    ),
+    e(Modal, {open: modalOpen, title: modalTitle, fields: modalFields, initial: modalInitial, onClose: ()=> setModalOpen(false), onSave: (updated)=> { modalSaveFn(updated); }})
+  );
+}
+
+/* render root */
+ReactDOM.createRoot(document.getElementById('root')).render(e(App));
+</script>
+</body>
+</html>
